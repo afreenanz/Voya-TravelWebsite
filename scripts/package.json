@@ -1,0 +1,11 @@
+{
+  "name": "voya-build",
+  "private": true,
+  "description": "Precompiles frontend JSX (run: npm --prefix scripts ci && npm --prefix scripts run build)",
+  "type": "module",
+  "scripts": {
+    "build": "node build_frontend.mjs",
+    "check": "node build_frontend.mjs --check"
+  },
+  "devDependencies": { "@babel/standalone": "7.29.0" }
+}

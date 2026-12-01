@@ -35,7 +35,7 @@ _The itinerary and dashboard screenshots show real AI output from the live site.
 
 | Layer | Tech |
 |---|---|
-| Frontend | HTML/CSS + React 18 (CDN) + Babel Standalone (no build step), Lucide icons |
+| Frontend | HTML/CSS + React 18 (CDN), JSX precompiled with Babel (`scripts/build_frontend.mjs`), Lucide icons |
 | Backend | Python, Flask 3, PyJWT |
 | Data / Auth / Storage | Supabase (Postgres, Auth, Storage) |
 | AI | OpenRouter → free NVIDIA Nemotron 3 Ultra, with automatic fallback to a second free model (configurable) |
@@ -80,17 +80,17 @@ backend/services/       memory.py (preferences + conversation history), ai.py (O
 backend/agent/          LangGraph travel agent: state, prompts, nodes (guardrails), graph, service
 backend/tools/          Agent tools: places, weather, budget, itinerary (generate/modify), geo verification
 eval/                   Agent evaluation set + runner (real LLM)
-scripts/                build_explore_samples.py → frontend/app/explore/samples.json
+scripts/                build_frontend.mjs (JSX → JS), build_explore_samples.py → frontend/app/explore/samples.json
 e2e/                    Playwright browser tests + local test server
 tests/                  pytest suite (unit + integration against Supabase)
 frontend/landing/       Landing page          → /
 frontend/auth/          Login/signup + OAuth  → /login, /auth/callback
-frontend/app/           Signed-in app (JSX)   → /app, /app/plan, /app/trips, /app/explore, /app/profile
+frontend/app/           Signed-in app (.jsx source + compiled .js) → /app, /app/plan, /app/trips, /app/explore, /app/profile
 frontend/shared/        CSS, logos, voya.js (session + API helper)
 supabase/schema.sql     Tables, indexes, RLS, grants, avatars bucket
 supabase/migrations/    Incremental migrations, run in order after schema.sql
 pyproject.toml          Dependencies + Vercel entrypoint + pytest config
-vercel.json             Flask framework, 120s max duration, daily keep-alive cron
+vercel.json             Flask framework, 120s max duration, daily keep-alive schedule
 ```
 
 ## Run locally
@@ -130,6 +130,20 @@ python backend/app.py     # → http://localhost:5001
 Run [`supabase/schema.sql`](supabase/schema.sql) in **Supabase → SQL Editor**. It's idempotent and creates the `users`, `trips` and `searches` tables, indexes, RLS, grants and the public `avatars` storage bucket.
 
 Then run each file in [`supabase/migrations/`](supabase/migrations/) in order. `001_agent_memory.sql` adds `user_preferences`, `conversations` and `conversation_messages` (foreign keys to `users.id` with cascade delete, RLS, no public access).
+`002_trips_user_id.sql` gives `trips` a `user_id` foreign key (cascade delete, backfilled from `user_email`) and a numeric `budget_amount` / `budget_currency`.
+`003_rate_limits.sql` adds the shared `rate_limits` table and the `rate_limit_hit` / `rate_limits_prune` functions.
+
+Run new migrations **before** deploying code that needs them. Each one is safe to run while the previous version of the app is live.
+
+### Frontend build
+
+The pages load precompiled `.js` files, not `.jsx`. After editing any `.jsx`, rebuild and commit both files:
+
+```bash
+npm --prefix scripts ci && npm --prefix scripts run build
+```
+
+The build uses the same Babel version and options the browser used before, so the output is unchanged. `pytest` fails if a `.js` file is out of date with its `.jsx`.
 
 ### Tests
 
@@ -152,7 +166,7 @@ node e2e/site_smoke.e2e.js http://127.0.0.1:5002 /tmp/shots        # every page:
 
 Tests never call the AI: OpenRouter's free tier allows 50 requests/day per account, shared with the live site, so the AI is faked in tests.
 
-Integration tests create throwaway `@example.com` users and delete everything they created. They're skipped automatically if `.env` or the migration is missing.
+Integration tests create throwaway `@example.com` users and delete everything they created. They're skipped automatically, with the name of the missing file, if `.env` or a migration is missing.
 
 ### Supabase Auth settings
 
@@ -169,7 +183,8 @@ Integration tests create throwaway `@example.com` users and delete everything th
 Notes:
 - The Flask app is a single Vercel Function (`pyproject.toml` → `backend.app:app`). `vercel.json` gives it `maxDuration: 120` because itinerary generation takes 15–40s.
 - Request bodies are capped at 4.5 MB on Vercel; avatars are limited to 2 MB.
-- Rate limits are in-memory per function instance (best-effort).
+- Rate limits for sign-in and AI endpoints are counted in Supabase (`rate_limits`), so they hold across every function instance. If the database can't be reached, a per-instance in-memory limit applies instead.
+- The daily keep-alive is a Vercel Schedule (`vercel.json` → `schedules.keepalive`). Set `CRON_SECRET` so only the scheduler can call it.
 
 ## License
 

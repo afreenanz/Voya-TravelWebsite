@@ -42,8 +42,8 @@ create table if not exists public.trips (
   flag           text,
   budget         text,
   days           int,
-  start_date     text,
-  end_date       text,
+  start_date     date,
+  end_date       date,
   travelers      int,
   travel_style   text,
   status         text not null default 'planning',
@@ -55,8 +55,8 @@ alter table public.trips add column if not exists cities         text;
 alter table public.trips add column if not exists flag           text;
 alter table public.trips add column if not exists budget         text;
 alter table public.trips add column if not exists days           int;
-alter table public.trips add column if not exists start_date     text;
-alter table public.trips add column if not exists end_date       text;
+alter table public.trips add column if not exists start_date     date;
+alter table public.trips add column if not exists end_date       date;
 alter table public.trips add column if not exists travelers      int;
 alter table public.trips add column if not exists travel_style   text;
 alter table public.trips add column if not exists gradient       text;

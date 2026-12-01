@@ -36,6 +36,14 @@ def _db_ready():
         voya.db().table("conversation_messages").select("id").limit(1).execute()
     except Exception as e:  # table missing → migration not run
         return f"Voya 2.0 tables missing — run supabase/migrations/001_agent_memory.sql ({e})"
+    try:
+        voya.db().table("trips").select("user_id,budget_amount").limit(1).execute()
+    except Exception as e:
+        return f"trips.user_id missing — run supabase/migrations/002_trips_user_id.sql ({e})"
+    try:
+        voya.db().table("rate_limits").select("bucket").limit(1).execute()
+    except Exception as e:
+        return f"rate_limits missing — run supabase/migrations/003_rate_limits.sql ({e})"
     return None
 
 
@@ -60,7 +68,7 @@ def make_user(db):
         return {"id": row["id"], "email": email, "headers": {"Authorization": f"Bearer {token}"}}
 
     yield factory
-    for email in created:  # memory rows cascade from users; trips/searches are keyed by email
+    for email in created:  # memory rows and trips cascade from users; searches are keyed by email
         db.table("trips").delete().eq("user_email", email).execute()
         db.table("searches").delete().eq("user_email", email).execute()
         db.table("users").delete().eq("email", email).execute()

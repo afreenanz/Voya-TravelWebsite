@@ -415,3 +415,16 @@ def test_autocomplete_survives_one_source_failing(monkeypatch):
 
 def test_flag_emoji():
     assert geo.flag_emoji("IN") == "🇮🇳" and geo.flag_emoji("") == "📍"
+
+
+@pytest.mark.parametrize("label, amount, currency, expected", [
+    ("₹1,20,000", None, None, (120000.0, "INR")),
+    ("$2,500", None, None, (2500.0, "USD")),
+    ("", 60000, "inr", (60000, "INR")),          # the user's budget from the summary wins
+    ("Mid-range", None, None, (None, None)),     # a label with no number → no numeric budget
+    ("", None, None, (None, None)),
+])
+def test_trip_budget_columns(label, amount, currency, expected):
+    from backend.services.trips import budget_columns
+    cols = budget_columns(label, amount, currency)
+    assert (cols["budget_amount"], cols["budget_currency"]) == expected

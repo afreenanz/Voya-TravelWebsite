@@ -6,6 +6,7 @@ issued by this server (HS256, signed with APP_SECRET_KEY). The user's email is
 taken from the verified token only — never from the request body or query.
 """
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -81,6 +82,10 @@ app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024  # Vercel caps request bodies
 app.json.sort_keys = False
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("voya")
+if APP_SECRET_KEY and len(APP_SECRET_KEY.encode()) < 32:
+    # HS256 needs a key of at least 32 bytes (RFC 7518 §3.2); a short one is guessable offline.
+    log.warning("APP_SECRET_KEY is shorter than 32 bytes; generate a new one with "
+                "python3 -c \"import secrets; print(secrets.token_urlsafe(48))\"")
 
 
 # ── Errors ──────────────────────────────────────────────────────────────────
@@ -224,16 +229,23 @@ def require_auth(fn):
 
 
 # ── Rate limiting ───────────────────────────────────────────────────────────
-# In-memory sliding window per user. On Vercel each function instance has its
-# own memory and instances are recycled, so this is a best-effort brake against
-# accidental hammering, not a hard global quota. A global limit would need a
-# shared store (e.g. a Supabase table or Redis).
+# Costly or abusable buckets (AI calls, sign-in) are counted in Supabase
+# (migration 003), so the limit holds across every serverless instance. Keys are
+# HMAC-hashed: the table never holds a raw email or IP. If the database can't be
+# reached the request falls back to a per-instance in-memory window instead of
+# failing. "lookup" (place autocomplete, many calls per search) stays in memory:
+# it's cheap, and a DB round trip per keystroke isn't worth it.
 _RATE = {"generate": (4, 60), "agent": (6, 60), "chat": (15, 60), "auth": (10, 60), "lookup": (60, 60)}
+_SHARED_BUCKETS = {"generate", "agent", "chat", "auth"}
 _rate_hits = defaultdict(deque)
 _rate_lock = threading.Lock()
 
 
-def rate_limit(bucket, key):
+def _too_fast(wait):
+    return ApiError(f"You're going a bit fast. Please wait {wait}s and try again.", 429)
+
+
+def _local_rate_limit(bucket, key):
     limit, window = _RATE[bucket]
     now = time.monotonic()
     with _rate_lock:
@@ -241,9 +253,36 @@ def rate_limit(bucket, key):
         while hits and now - hits[0] > window:
             hits.popleft()
         if len(hits) >= limit:
-            wait = int(window - (now - hits[0])) + 1
-            raise ApiError(f"You're going a bit fast. Please wait {wait}s and try again.", 429)
+            raise _too_fast(int(window - (now - hits[0])) + 1)
         hits.append(now)
+
+
+def rate_key_hash(key):
+    secret = (APP_SECRET_KEY or "voya-rate-limit").encode()
+    return hmac.new(secret, str(key).encode(), hashlib.sha256).hexdigest()
+
+
+def shared_rate_limit(bucket, key):
+    """Count a hit in Supabase. → seconds to wait (0 = allowed). Raises if the DB call fails."""
+    limit, window = _RATE[bucket]
+    res = db().rpc("rate_limit_hit", {"p_bucket": bucket, "p_key_hash": rate_key_hash(key),
+                                      "p_limit": limit, "p_window_s": window}).execute()
+    return int(res.data or 0)
+
+
+def rate_limit(bucket, key):
+    # Tests use the in-memory limiter so unit tests never touch the network;
+    # the shared one has its own integration test.
+    if bucket in _SHARED_BUCKETS and not app.testing:
+        try:
+            wait = shared_rate_limit(bucket, key)
+        except Exception:
+            log.warning("shared rate limit unavailable; using in-memory limit", exc_info=True)
+        else:
+            if wait:
+                raise _too_fast(wait)
+            return
+    _local_rate_limit(bucket, key)
 
 
 def _client_ip():
@@ -357,6 +396,14 @@ def favicon():
 @app.get("/login/")
 def login_page():
     return page(AUTH_DIR, "index.html")
+
+
+@app.get("/login/<name>.js")
+def login_script(name):
+    """The sign-in page's compiled script (frontend/auth/*.js); nothing else in that folder is public."""
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+        return send_from_directory(FRONTEND_DIR, "404.html"), 404
+    return send_from_directory(AUTH_DIR, f"{name}.js")
 
 
 APP_PAGES = {
@@ -617,6 +664,8 @@ def _trip_out(row):
         "cities":        row.get("cities") or row.get("destination") or "",
         "flag":          row.get("flag") or "✈️",
         "budget":        str(row.get("budget") or ""),
+        "budgetAmount":  float(row["budget_amount"]) if row.get("budget_amount") is not None else None,
+        "budgetCurrency": row.get("budget_currency") or None,
         "days":          row.get("days") or len(days),
         "startDate":     row.get("start_date") or "",
         "endDate":       row.get("end_date") or "",
@@ -657,12 +706,15 @@ def api_save_trip():
     if len(json.dumps(days)) > 200_000:
         raise ApiError("This itinerary is too large to save.", 400)
 
+    budget_label = text(trip, "budget", max_len=40)
     row = {
+        "user_id":        current_user_id(),
         "user_email":     g.email,
         "destination":    text(trip, "destination", required=True, max_len=120, label="Destination"),
         "cities":         text(trip, "cities", max_len=200),
         "flag":           text(trip, "flag", max_len=16) or "✈️",
-        "budget":         text(trip, "budget", max_len=40),
+        "budget":         budget_label,
+        **trips_service.budget_columns(budget_label, (summary or {}).get("budget"), (summary or {}).get("currency")),
         "days":           int_field(trip, "days", default=len(days), lo=1, hi=60, label="Days"),
         "start_date":     text(trip, "startDate", max_len=40) or None,   # column is a date in the live DB
         "end_date":       text(trip, "endDate", max_len=40) or None,
@@ -682,7 +734,7 @@ def api_save_trip():
 @app.get("/api/get-trips")
 @require_auth
 def api_get_trips():
-    res = db().table("trips").select("*").eq("user_email", g.email).order("id", desc=True).execute()
+    res = db().table("trips").select("*").eq("user_id", current_user_id()).order("id", desc=True).execute()
     return ok(trips=[_trip_out(r) for r in res.data or []])
 
 
@@ -694,7 +746,7 @@ def api_update_trip_status(trip_id):
     if status not in VALID_STATUSES:
         raise ApiError("Invalid trip status.", 400)
     res = (db().table("trips").update({"status": status})
-           .eq("id", trip_id).eq("user_email", g.email).execute())
+           .eq("id", trip_id).eq("user_id", current_user_id()).execute())
     if not res.data:
         raise ApiError("Trip not found.", 404)
     return ok(trip=_trip_out(res.data[0]))
@@ -703,7 +755,7 @@ def api_update_trip_status(trip_id):
 @app.delete("/api/delete-trip/<int:trip_id>")
 @require_auth
 def api_delete_trip(trip_id):
-    res = db().table("trips").delete().eq("id", trip_id).eq("user_email", g.email).execute()
+    res = db().table("trips").delete().eq("id", trip_id).eq("user_id", current_user_id()).execute()
     if not res.data:
         raise ApiError("Trip not found.", 404)
     return ok()
@@ -934,17 +986,25 @@ def api_places_autocomplete():
         raise ApiError(f"Place search is unavailable right now ({e}).", 503)
 
 
-# ── Keep-alive (Vercel Cron) ────────────────────────────────────────────────
-# Supabase pauses free projects after ~7 days without activity. A daily cron
-# (vercel.json) makes one tiny query so the demo never goes to sleep.
+# ── Keep-alive (Vercel Schedule) ────────────────────────────────────────────
+# Supabase pauses free projects after ~7 days without activity. A daily
+# schedule (vercel.json → schedules.keepalive) makes one tiny query so the demo
+# never goes to sleep, and prunes expired rate-limit windows.
+# Set CRON_SECRET in Vercel so only the scheduler can call it (Vercel sends it
+# as a Bearer token); without it the route is public but harmless and rate-limited.
 @app.get("/api/cron/keepalive")
 def api_keepalive():
     cron_secret = (os.getenv("CRON_SECRET") or "").strip()
-    if cron_secret and request.headers.get("Authorization", "") != f"Bearer {cron_secret}":
+    if cron_secret and not hmac.compare_digest(request.headers.get("Authorization", ""), f"Bearer {cron_secret}"):
         raise ApiError("Not found.", 404)
     rate_limit("auth", "keepalive:" + _client_ip())
     db().table("users").select("id").limit(1).execute()
-    return ok(at=datetime.now(timezone.utc).isoformat())
+    pruned = None
+    try:
+        pruned = int(db().rpc("rate_limits_prune", {}).execute().data or 0)
+    except Exception:  # migration 003 not run yet: keep-alive still succeeds
+        log.warning("rate_limits_prune failed", exc_info=True)
+    return ok(at=datetime.now(timezone.utc).isoformat(), pruned_rate_windows=pruned)
 
 
 # ── AI ──────────────────────────────────────────────────────────────────────

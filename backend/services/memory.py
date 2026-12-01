@@ -217,7 +217,7 @@ def build_user_context(client, user_id, email):
                    .eq("id", user_id).limit(1).execute())
     profile = profile_res.data[0] if profile_res.data else {}
     trips_res = (client.table("trips").select("destination,status,start_date,end_date,days")
-                 .eq("user_email", email).order("created_at", desc=True).limit(5).execute())
+                 .eq("user_id", user_id).order("created_at", desc=True).limit(5).execute())
     return {
         "name": profile.get("full_name") or profile.get("name") or "",
         "home_airport": profile.get("home_airport") or "",

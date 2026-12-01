@@ -54,7 +54,7 @@ Making free AI models reliable: they hang, get rate-limited, or return empty ans
 ## 2. Architecture in one diagram
 
 ```
-                     Browser  (React 18 from CDN, no build step)
+                     Browser  (React 18 from CDN, JSX precompiled)
                         │  same origin: pages + /api, no CORS
                         ▼
         ┌──────────────────────────────────────────────┐
@@ -82,7 +82,7 @@ Making free AI models reliable: they hang, get rate-limited, or return empty ans
 
 | Layer | Choice | Why (what to say) |
 |---|---|---|
-| Frontend | **React 18 from a CDN + Babel Standalone**, Lucide icons | The UI came from a Figma export as JSX. Serving it directly means no build tooling. Trade-off: the first load downloads Babel (slower). Next step would be Vite. |
+| Frontend | **React 18 from a CDN, JSX precompiled with Babel**, Lucide icons | The UI came from a Figma export as JSX. It used to compile in the browser (a ~3 MB Babel download on every first load). Now `scripts/build_frontend.mjs` compiles it once with the *same* Babel version and options, so the output is byte-identical and nothing else had to change. The `.js` files are committed because the deploy is a Python function with no Node build step; a test fails if they're stale. |
 | API helper | `frontend/shared/voya.js` | One place for the session token, `Voya.api()` (fetch + error handling + 401 redirect) and `Voya.stream()` (reads Server-Sent Events). |
 | Backend | **Python, Flask 3** | Simple, explicit, and it runs on Vercel as a single function. Serves pages and API together. |
 | Sessions | **PyJWT (HS256)** | Every login method ends with the server issuing its own signed token, so the API has one way to identify users. |
@@ -133,10 +133,12 @@ frontend/
 supabase/
   schema.sql           users, trips, searches + RLS + grants + avatars bucket (idempotent)
   migrations/001_agent_memory.sql   user_preferences, conversations, conversation_messages
+  migrations/002_trips_user_id.sql  trips.user_id FK + numeric budget
+  migrations/003_rate_limits.sql    shared rate-limit counter
 tests/                 pytest: unit, integration (real Supabase), opt-in live API tests
 e2e/                   Playwright: agent flow (desktop + mobile) and full-site smoke test
 eval/                  20 realistic requests + runner for the real LLM
-vercel.json            framework flask, maxDuration 120s, daily keep-alive cron
+vercel.json            framework flask, maxDuration 120s, daily keep-alive schedule
 pyproject.toml         Dependencies Vercel installs + entrypoint backend.app:app + pytest config
 ```
 
@@ -144,7 +146,7 @@ pyproject.toml         Dependencies Vercel installs + entrypoint backend.app:app
 
 ## 5. Database
 
-Supabase Postgres. Two files: `supabase/schema.sql` (version 1 tables) and `supabase/migrations/001_agent_memory.sql` (version 2 memory). Both are **idempotent** (`create … if not exists`, `on conflict`), so running them twice is safe.
+Supabase Postgres. `supabase/schema.sql` (version 1 tables) plus numbered files in `supabase/migrations/` (001 memory, 002 trip owner FK, 003 rate limits). All are **idempotent** (`create … if not exists`, `on conflict`), so running them twice is safe.
 
 ### Tables
 
@@ -152,7 +154,7 @@ Supabase Postgres. Two files: `supabase/schema.sql` (version 1 tables) and `supa
 `id uuid PK`, `email` (unique, lower-case), `name`, `full_name`, `password_hash` (password accounts only), `phone`, `home_airport`, `preferred_budget`, `travel_style`, `bio`, `avatar_url`, `created_at`.
 
 **`trips`**: saved itineraries.
-`id bigint PK`, `user_email` (indexed), `destination`, `cities`, `flag`, `budget`, `days`, `start_date`, `end_date`, `travelers`, `travel_style`, `status` (`planning | upcoming | completed | wishlist`), `gradient`, `itinerary_json jsonb` (`{days, cost_breakdown, …}`), `created_at`.
+`id bigint PK`, `user_id → users.id CASCADE` (indexed with `id desc`), `user_email` (kept for older rows), `destination`, `cities`, `flag`, `budget` (display label) + `budget_amount numeric` / `budget_currency`, `days`, `start_date date`, `end_date date`, `travelers`, `travel_style`, `status` (`planning | upcoming | completed | wishlist`), `gradient`, `itinerary_json jsonb` (`{days, cost_breakdown, …}`), `created_at`.
 
 **`searches`**: recent searches on the dashboard. `id`, `user_email`, `destination`, `created_at`.
 
@@ -169,7 +171,13 @@ Supabase Postgres. Two files: `supabase/schema.sql` (version 1 tables) and `supa
 - Only the backend uses the **service-role key**, which stays in server env vars. The backend filters every query by the signed-in user.
 
 ### Why do old tables use `user_email` but new ones use `user_id`?
-The original tables linked by email because email was the one identifier shared by all login methods. For the new tables I used **real foreign keys to `users.id` with `ON DELETE CASCADE`**: deleting a user automatically deletes their preferences and conversations, and the database enforces it (there's a test for that). I didn't migrate the old tables, to avoid risking working data; that's a sensible next step.
+The original tables linked by email because email was the one identifier shared by all login methods. For the new tables I used **real foreign keys to `users.id` with `ON DELETE CASCADE`**: deleting a user automatically deletes their preferences and conversations, and the database enforces it (there's a test for that). Later, migration 002 moved `trips` over too, without downtime:
+- add a nullable `user_id` and backfill it from `users` by email,
+- a `BEFORE INSERT` trigger fills `user_id` from `user_email`, so the previous deploy kept working while the migration was live,
+- "owner required" is a `CHECK … NOT VALID` constraint: enforced on every new or changed row, while 4 legacy rows from before sign-in existed (no email, invisible to everyone) are left alone instead of deleted,
+- then the code switched every trips query to `user_id`.
+
+`searches` still uses email: it's a 5-row recent-search list, and it's cleared when a user clears it.
 
 ### Why JSONB for itineraries and preferences?
 An itinerary is a nested document that is always read and written as a whole, never queried by individual activity. JSONB keeps it in one row. Preferences are a small, allowlisted object; the application validates the keys, so the flexible column doesn't let junk in.
@@ -221,7 +229,7 @@ Every `/api` response is JSON: `{"success": true, …}` or `{"success": false, "
 | Agent (v2, 6/min) | `POST /api/agent/chat` (JSON), `POST /api/agent/stream` (SSE), `POST /api/agent/confirm` | Confirm takes `{conversation_id, action: "save_trip"}` |
 | Photos | `GET /api/photo?place=` (60/min) | A real photo for any place (server-cached); trips also store theirs when saved |
 | Places | `GET /api/places/autocomplete?q=&kind=destination\|departure` (60/min) | Worldwide suggestions for the planner; keeps the Geoapify key server-side |
-| Ops | `GET /api/cron/keepalive` | Daily Vercel cron; optional `CRON_SECRET` |
+| Ops | `GET /api/cron/keepalive` | Daily Vercel Schedule; prunes old rate-limit windows; optional `CRON_SECRET` |
 
 Pages: `/`, `/login`, `/app`, `/app/plan`, `/app/trips`, `/app/explore`, `/app/profile`, `/app/settings`, `/auth/callback`, plus static files. Anything else gets the 404 page.
 
@@ -436,7 +444,7 @@ Chips per list (add/remove), pace selector, budget text. **Save**, **Undo change
 | Open redirect | `next` must start with `/app` |
 | Headers | `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `no-store` on the API |
 
-**Known gaps (say these confidently):** tokens can't be revoked before they expire (7 days); there's no email verification for password signups; rate limits are per serverless instance, not global (a shared store like Redis would fix that).
+**Known gaps (say these confidently):** tokens can't be revoked before they expire (7 days); there's no email verification for password signups; rate limits use fixed one-minute windows, so a burst at a window boundary can get up to 2× the limit.
 
 ---
 
@@ -463,7 +471,7 @@ Turning off hidden reasoning made itineraries **2–4× faster** (81s → 44s on
 ### Free-tier strategy
 - **OpenRouter:** 50 free-model requests a day per account (1,000/day after a one-time $10 credit). Hence: 2 AI calls per plan, tests that never call the AI, and an honest "daily limit" message.
 - **Geoapify:** 3,000 credits/day. **Open-Meteo:** free, no key.
-- **Supabase free projects pause after about a week of inactivity**, so a daily Vercel cron (`/api/cron/keepalive`, 06:00 UTC) runs one tiny query.
+- **Supabase free projects pause after about a week of inactivity**, so a daily Vercel Schedule (`/api/cron/keepalive`, 06:00 UTC) runs one tiny query.
 
 ---
 
@@ -540,12 +548,12 @@ Use the format **Situation → what I found → fix → result**.
 | Decision | Upside | Downside / next step |
 |---|---|---|
 | Plan-and-execute (1 planning call) instead of a ReAct loop | 2 AI calls per plan; guardrails are deterministic and testable | Less flexible for long multi-step reasoning; with a paid model, a native tool-calling loop would be worth evaluating |
-| CDN React + in-browser Babel | No build step; matches the Figma export | Slower first load → move to Vite |
+| CDN React + precompiled JSX (committed) | No Node step in the deploy; byte-identical to the old in-browser output | Move to a bundler (Vite) for code splitting |
 | One Flask function | Simple deploys, no CORS | Long AI calls tie up the function → a background job queue for itineraries |
-| In-memory rate limits | Zero infrastructure | Not global → Redis / Upstash |
+| Rate limits in Postgres (fixed window, one RPC) | No new service; atomic `INSERT … ON CONFLICT`; keys are HMAC-hashed | Extra ~DB round trip per costly request; very high traffic → Redis |
 | Free models only | ₹0 running cost | 50 requests/day, occasional outages → paid fallback or $10 credit |
 | Straight-line distances | No extra paid API | Not real travel times → a routing API |
-| Old tables keyed by email | Didn't risk working data | Migrate `trips`/`searches` to `user_id` foreign keys |
+| `searches` still keyed by email | Tiny, user-clearable list | Move to `user_id` if it grows |
 | JWT in localStorage, 7 days | Simple | No revocation → server-side sessions or short-lived tokens + refresh |
 
 **"Book it all" doesn't book anything.** It saves the trip as Upcoming. Real booking would need partner APIs.
@@ -641,7 +649,7 @@ Intent accuracy, tool-selection accuracy (after guardrails), parameter extractio
 
 ### Deployment and ops
 **Q: How is it deployed?**
-Push to `main` → Vercel builds and deploys production. Python dependencies come from `pyproject.toml`, the entrypoint is `backend.app:app`, `maxDuration` is 120s, and a daily cron is defined in `vercel.json`. Env vars are set in Vercel. New dependencies go to a branch first for a preview deployment.
+Push to `main` → Vercel builds and deploys production. Python dependencies come from `pyproject.toml`, the entrypoint is `backend.app:app`, `maxDuration` is 120s, and a daily schedule is defined in `vercel.json` (`schedules`, which replaced the legacy `crons`). Env vars are set in Vercel. New dependencies go to a branch first for a preview deployment.
 
 **Q: How do you debug production?**
 `vercel logs` filtered by path or text. That's how I found the expired key, the reasoning issue and the daily limit. Keys are masked when reading logs.
