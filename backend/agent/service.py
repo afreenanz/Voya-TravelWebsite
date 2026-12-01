@@ -70,7 +70,7 @@ def confirm_save(db, user_id, email, conversation_id):
     draft = conv.get("draft_itinerary")
     if not draft:
         raise AgentInputError("There's no itinerary in this conversation to save.")
-    saved = trips.save_itinerary(db, email, draft)   # raises TripError → nothing claimed
+    saved = trips.save_itinerary(db, user_id, email, draft)   # raises TripError → nothing claimed
     draft = {**draft, "saved_trip_id": saved["trip_id"]}
     memory.set_draft_itinerary(db, user_id, conversation_id, draft)
     reply = (f"Done! Your {draft.get('destination')} trip is saved in My Trips." if saved["status"] == "saved"

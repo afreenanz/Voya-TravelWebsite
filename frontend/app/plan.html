@@ -40,28 +40,25 @@
 <body>
   <div id="root"></div>
 
-  <!-- React 18 + Babel -->
+  <!-- React 18 (JSX is precompiled: scripts/build_frontend.mjs) -->
   <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"
     integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z"
     crossorigin="anonymous"></script>
   <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"
     integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1"
     crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js"
-    integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y"
-    crossorigin="anonymous"></script>
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"
     integrity="sha384-hJnF5AwidE18GSWTAGHv3ByzzvfNZ1Tcx5y1UUV3WkauuMCEzBJBMSwSt/PUPXnM"
     crossorigin="anonymous"></script>
 
   <!-- Shared Voya primitives (C, Icon, VBtn, VCard, VChip, VAvatar, VSectionHead) -->
-  <script type="text/babel" src="/app/dashboard/components.jsx"></script>
+  <script src="/app/dashboard/components.js" defer></script>
 
   <!-- Plan trip components (load order matters) -->
-  <script type="text/babel" src="/app/plantrip/Sidebar.jsx"></script>
-  <script type="text/babel" src="/app/plantrip/PlanForm.jsx"></script>
-  <script type="text/babel" src="/app/plantrip/ItineraryView.jsx"></script>
-  <script type="text/babel" src="/app/plantrip/MyTripsView.jsx"></script>
-  <script type="text/babel" src="/app/plantrip/App.jsx"></script>
+  <script src="/app/plantrip/Sidebar.js" defer></script>
+  <script src="/app/plantrip/PlanForm.js" defer></script>
+  <script src="/app/plantrip/ItineraryView.js" defer></script>
+  <script src="/app/plantrip/MyTripsView.js" defer></script>
+  <script src="/app/plantrip/App.js" defer></script>
 </body>
 </html>

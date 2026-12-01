@@ -312,7 +312,7 @@ def execute_tools(state, config):
                     res = {"status": "ok", "budget_summary": draft["budget_summary"]}
                     detail = f"Estimated total {draft['budget_summary']['total_formatted']}"
             elif tool == "save_trip":
-                saved = trips.save_itinerary(d.db, state["email"], draft)
+                saved = trips.save_itinerary(d.db, state["user_id"], state["email"], draft)
                 draft = {**draft, "saved_trip_id": saved["trip_id"]}
                 changed = True
                 res = {"status": "ok", "outcome": saved["status"], "trip_id": saved["trip_id"]}
